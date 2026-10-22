@@ -1,0 +1,11 @@
+# firmware images and unpacked output are not redistributable
+*.all
+*.rst
+*.zip
+*.bin
+out/
+unpacked*/
+__pycache__/
+*.py[cod]
+.venv/
+venv/

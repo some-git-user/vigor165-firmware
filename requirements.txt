@@ -1,0 +1,2 @@
+# Only needed to COMPRESS on repack; decoding is pure-Python (dray_lz4.py).
+lz4
