@@ -7,6 +7,28 @@ it in a curses TUI with live filtering, like `top` for logs.
 Nothing is installed on the server: it only runs `tail -F`. Parsing,
 categorising and filtering all happen locally, using only the stdlib.
 
+HOW THE LOGS ARRIVE
+    DrayTek provides a proprietary Windows "Syslog Server" utility for
+    reading Vigor logs. This deployment does not use it. The log host
+    ingests the same data using standard Linux components, which are
+    scriptable, headless and independent of the vendor toolchain:
+
+      1. The Vigor is configured (Web UI: Syslog Save to -> Syslog Server)
+         to forward its log over UDP to <log-host>:5140.
+      2. rsyslogd loads the imudp input module and listens on that port.
+         A drop-in rule (/etc/rsyslog.d/10-vigor.conf) routes by source IP
+         into /var/log/vigor/vigor.log (events: firewall, DNS, DSL/PPPoE,
+         system) and vigor-sessions.log (per-connection records). Each
+         branch terminates with "stop", so entries are not duplicated into
+         /var/log/syslog.
+      3. logrotate (/etc/logrotate.d/vigor) retains approximately 30 days
+         of events and 2 days of session records, compressed.
+
+    The output is plain syslog text, so this viewer requires only `tail -F`
+    over SSH; no agent, parser, or vendor software runs on the host. The
+    DrayTek utility and this viewer are independent consumers of the same
+    router log, with no dependency between them.
+
 CONFIG
     The log host is never hardcoded. Give it in one of these ways, highest
     precedence first:
@@ -29,11 +51,12 @@ CONFIG
     untrusted network is not verified.
 
 SETUP
-    If the key is passphrase protected, load it into the agent first (a GUI
-    dialog asks you for the passphrase, so it never passes through a pipe):
+    If the key is passphrase protected, load it into the agent first. The
+    passphrase is requested through a GUI dialog, so it never passes through
+    a pipe or appears in shell history:
 
         export SSH_ASKPASS=/usr/bin/ssh-askpass SSH_ASKPASS_REQUIRE=force
-        setsid ssh-add ~/.ssh/<your-key> >/dev/null 2>&1 &
+        setsid ssh-add ~/.ssh/<key-path> >/dev/null 2>&1 &
 
 EXAMPLES
     tools/vigor_log_top.py --host vigor-logs          # follow vigor.log
@@ -107,12 +130,12 @@ SESSIONS_LOG = "vigor-sessions.log"
 
 BUFFER_LINES = 20000          # ring buffer per source
 SEED_LINES = 500              # lines read back when following starts
-MAX_SEED = BUFFER_LINES       # --since cannot ask for more than we can keep
+MAX_SEED = BUFFER_LINES       # --since cannot request more than the buffer holds
 OBSERVED_RATE = 0.35          # avg lines/second in vigor.log
 
 SSH_OPTS = [
-    # -n: stdin from /dev/null. Without it ssh inherits our terminal and eats
-    # every keystroke, which kills all keyboard input in the TUI.
+    # -n: stdin from /dev/null. Without it, ssh inherits the terminal and
+    # consumes every keystroke, leaving the TUI without keyboard input.
     "-n",
     "-o", "BatchMode=yes",
     "-o", "ConnectTimeout=10",
@@ -162,15 +185,15 @@ CAT_COLORS = {
 @dataclass(slots=True)
 class Rec:
     ts: float                 # epoch decoded from the router stamp
-    arr: float                # local arrival epoch (what we actually received it at)
+    arr: float                # local arrival epoch, when the line was received
     stamp: str                # router-reported "Dec 11 14:39:05"
     cat: str
     src: str
     dst: str
     name: str                 # DNS name, else ""
     mac: str                  # LAN MAC if the line carries one, else ""
-    reboot: bool              # router clock not yet synced => just booted
-    note: str                 # compact remainder for display (no dupes)
+    reboot: bool              # router clock unsynced, so shortly after boot
+    note: str                 # compact remainder for display, without duplicates
     msg: str                  # message body
     raw: str
 
@@ -369,8 +392,8 @@ class Reader(threading.Thread):
                 if why:
                     self.error = why
                 elif rc:
-                    self.error = (f"stream ended (ssh rc={rc}); is your key "
-                                  f"loaded in the ssh agent?")
+                    self.error = (f"stream ended (ssh rc={rc}); confirm the key "
+                                  f"is loaded in the ssh agent")
                 else:
                     self.error = "stream ended (log file closed)"
 
@@ -559,8 +582,9 @@ def read_key(stdscr) -> str | int:
 
 
 HELP = ("/ filter  c/C cats  f pause  PgUp/PgDn  HOME/END (g/G)  t time  q quit")
-# "!" marks a line whose router clock had not synced yet, i.e. right after a
-# reboot. Those lines are the ones to look at when triaging an unexpected boot.
+# "!" marks a line recorded before the router clock synchronised, that is,
+# shortly after a reboot. These entries are relevant when triaging an
+# unexpected restart.
 
 
 class UI:
@@ -629,7 +653,7 @@ class UI:
             (f" filter: {m.filter_text or '(none)'}  "
              f"shown {len(m.shown)}/{m.total} ({m.rate_shown:.1f}/s)  ",
              curses.A_DIM),
-            (f" {cats}   ! = clock unsynced (just rebooted)  "
+            (f" {cats}   ! = clock unsynced (recent reboot)  "
              f"time: {'router' if self.show_router_time else 'local arrival'}",
              curses.A_DIM),
         ]
@@ -766,9 +790,9 @@ def run(stdscr, args) -> None:
     stdscr.keypad(True)
 
     if args.since:
-        # Size the seed from the observed rate. We deliberately do NOT filter
-        # on the log clock afterwards: an unsynced router stamps fresh lines
-        # "Jan  1", so a stamp cutoff would hide the post-reboot lines.
+        # Size the seed from the observed rate. Filtering on the log clock is
+        # deliberately not applied afterwards: an unsynced router stamps fresh
+        # lines "Jan  1", so a stamp cutoff would hide the post-reboot lines.
         args.seed = min(max(int(parse_duration(args.since) * OBSERVED_RATE),
                             10), MAX_SEED)
 
@@ -797,7 +821,8 @@ def run(stdscr, args) -> None:
                 text = ui.prompt("filter (regex): ", model.filter_text)
                 if text is not None:
                     err = model.set_filter(text.strip())
-                    ui.flash(err) if err else None
+                    if err:
+                        ui.flash(err)
                     ui.jump_end()
             elif key == ord("c"):
                 vis = [c for c in CATEGORIES if c not in model.hidden]
@@ -822,9 +847,9 @@ def run(stdscr, args) -> None:
                     ui.jump_end()
             elif key == ord("t"):
                 ui.show_router_time = not ui.show_router_time
-                ui.flash("showing the router's own clock"
+                ui.flash("time source: router clock"
                          if ui.show_router_time else
-                         "showing local arrival time (when we received it)")
+                         "time source: local arrival time")
             elif key == ord("r"):
                 model.rescan()
                 ui.flash("buffer rescanned")
@@ -930,11 +955,12 @@ def main() -> int:
                 "no log host configured. Use --host <ssh-target>, or "
                 "export VIGOR_LOG_HOST=<ssh-target>, or add "
                 '"host = <ssh-target>" to ' + CONFIG_PATH + ".\n"
-                "Tip: define an ssh config alias so no credentials land in "
-                "history. For a captured file instead, use --input FILE.")
+                "Defining an ssh config alias avoids recording credentials in "
+                "shell history. To browse a captured file instead, use "
+                "--input FILE.")
         if not os.environ.get("SSH_AUTH_SOCK"):
             ap.error("SSH_AUTH_SOCK is unset, so a passphrase-protected key "
-                     "cannot be used. Load your key into the ssh agent first "
+                     "cannot be used. Load the key into the ssh agent first "
                      "(see the SETUP section above).")
 
     try:
