@@ -1,0 +1,951 @@
+#!/usr/bin/env python3
+"""vigor_log_top.py — interactive, top-like viewer for the Vigor syslog.
+
+Streams the Vigor165 syslog from the log-collecting host over SSH and renders
+it in a curses TUI with live filtering, like `top` for logs.
+
+Nothing is installed on the server: it only runs `tail -F`. Parsing,
+categorising and filtering all happen locally, using only the stdlib.
+
+CONFIG
+    The log host is never hardcoded. Give it in one of these ways, highest
+    precedence first:
+
+        --host <ssh-target>          # e.g. --host logserv
+        $VIGOR_LOG_HOST              # e.g. export VIGOR_LOG_HOST=logserv
+        ~/.config/vigor-log-top.conf # "host = logserv"
+
+    The easiest setup is an ssh config alias, so no credentials ever appear in
+    shell history:
+
+        Host vigor-logs
+            HostName <log-server-ip>
+            User <user>
+
+    then:  VIGOR_LOG_HOST=vigor-logs tools/vigor_log_top.py
+
+    Host keys are accepted on first use (StrictHostKeyChecking=accept-new),
+    which is fine on a trusted LAN but means a first connection over an
+    untrusted network is not verified.
+
+SETUP
+    If the key is passphrase protected, load it into the agent first (a GUI
+    dialog asks you for the passphrase, so it never passes through a pipe):
+
+        export SSH_ASKPASS=/usr/bin/ssh-askpass SSH_ASKPASS_REQUIRE=force
+        setsid ssh-add ~/.ssh/<your-key> >/dev/null 2>&1 &
+
+EXAMPLES
+    tools/vigor_log_top.py --host vigor-logs          # follow vigor.log
+    tools/vigor_log_top.py --host vigor-logs -s       # + vigor-sessions.log
+    tools/vigor_log_top.py --since 2h       # seed ~2h of history, then follow
+    tools/vigor_log_top.py -f 'github|dns'  # start with a regex filter
+    tools/vigor_log_top.py --input x.log    # offline: browse a captured file
+
+KEYS
+    /            enter regex filter (case-insensitive)
+    c            hide one category (cycle)      C  show only one category
+    f            pause / resume live follow
+    UP/DOWN      scroll one line                PgUp/PgDn  scroll one page
+    HOME         jump to top of buffer (pauses) END  back to the live tail
+    t            toggle router clock vs local arrival time
+    r            re-scan the buffer             q  quit
+"""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import os
+import queue
+import re
+import shlex
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+
+# --------------------------------------------------------------------------- #
+# remote defaults
+# --------------------------------------------------------------------------- #
+
+# Nothing identifying about the log host is baked in: it comes from a flag,
+# the environment, or a user-owned config file.
+CONFIG_PATH = os.environ.get(
+    "VIGOR_LOG_CONFIG",
+    os.path.join(os.environ.get("XDG_CONFIG_HOME",
+                                os.path.expanduser("~/.config")),
+                 "vigor-log-top.conf"))
+REMOTE_DIR = os.environ.get("VIGOR_LOG_DIR", "/var/log/vigor")
+FALLBACK_DIR_NOTE = ("set the directory with --remote-dir or $VIGOR_LOG_DIR")
+
+
+def read_config_file(path: str = CONFIG_PATH) -> dict[str, str]:
+    """Read simple `key = value` lines. Missing file is not an error."""
+    cfg: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                cfg[k.strip().lower()] = v.strip().strip('"').strip("'")
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print(f"warning: cannot read {path}: {e}", file=sys.stderr)
+    return cfg
+
+
+def resolve_host(cli_host: str | None, cfg: dict[str, str]) -> str | None:
+    return cli_host or os.environ.get("VIGOR_LOG_HOST") or cfg.get("host")
+EVENTS_LOG = "vigor.log"
+SESSIONS_LOG = "vigor-sessions.log"
+
+BUFFER_LINES = 20000          # ring buffer per source
+SEED_LINES = 500              # lines read back when following starts
+MAX_SEED = BUFFER_LINES       # --since cannot ask for more than we can keep
+OBSERVED_RATE = 0.35          # avg lines/second in vigor.log
+
+SSH_OPTS = [
+    # -n: stdin from /dev/null. Without it ssh inherits our terminal and eats
+    # every keystroke, which kills all keyboard input in the TUI.
+    "-n",
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=10",
+    "-o", "ServerAliveInterval=30",
+    "-o", "StrictHostKeyChecking=accept-new",
+]
+
+# --------------------------------------------------------------------------- #
+# parsing
+# --------------------------------------------------------------------------- #
+
+# DrayOS syslog shape: "<Mon> <day> <hh:mm:ss> <router-ip> DrayTek: <msg>"
+# The day field may be space padded, and the year is absent (plain syslog).
+LINE_RE = re.compile(
+    r"^(?P<mon>[A-Z][a-z]{2})\s+(?P<day>\d{1,2})\s+(?P<hms>\d{2}:\d{2}:\d{2})\s"
+    r"(?P<host>[\d.]+)\s+(?P<tag>\S+):\s?(?P<msg>.*)$"
+)
+
+MONTHS = {m: i for i, m in enumerate(
+    "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1)}
+
+# "[FILTER][Block][LAN/RT->WAN, ...]" / "[MAC_BIND][Pass][...]" / "[Pass][...]"
+BRACKET_RE = re.compile(r"^\[(?P<cat>[^\]]+)\]")
+# firewall/MAC_BIND carry "@S:R=2:1, SRC:PORT->DST:PORT" with NO spaces
+ADDR_TIGHT_RE = re.compile(
+    r"(?P<src>[\d.]+):(?P<sport>\d+)->(?P<dst>[\d.]+):(?P<dport>\d+)")
+# Portless form, used by ICMP blocks.
+ADDR_NOPORT_RE = re.compile(r"(?P<src>[\d.]+)->(?P<dst>[\d.]+)")
+# session lines use " SRC:PORT -> DST:PORT (TCP)" WITH spaces
+ADDR_SPACED_RE = re.compile(
+    r"(?P<src>[\d.]+):(?P<sport>\d+)\s*->\s*(?P<dst>[\d.]+):(?P<dport>\d+)")
+DNS_RE = re.compile(r"DNS -> (?P<server>[\d.]+) inquire (?P<name>\S+)")
+MAC_RE = re.compile(r"\(MAC=(?P<mac>[0-9A-Fa-f-]{17})\)")
+# the LAN address that sits between "): " and " DNS ->"
+DNS_SRC_RE = re.compile(r"\):\s*(?P<ip>[\d.]+)\s+DNS ->")
+PROTO_RE = re.compile(r"\((?:TCP|UDP)\)")
+
+CATEGORIES = ["FILTER", "DNS", "SESSION", "PPPOE", "ADSL", "MACBIND",
+              "SYS", "OTHER"]
+
+CAT_COLORS = {
+    "FILTER": "red", "DNS": "cyan", "SESSION": "dim", "PPPOE": "yellow",
+    "ADSL": "magenta", "MACBIND": "green", "SYS": "bold", "OTHER": "white",
+}
+
+
+@dataclass(slots=True)
+class Rec:
+    ts: float                 # epoch decoded from the router stamp
+    arr: float                # local arrival epoch (what we actually received it at)
+    stamp: str                # router-reported "Dec 11 14:39:05"
+    cat: str
+    src: str
+    dst: str
+    name: str                 # DNS name, else ""
+    mac: str                  # LAN MAC if the line carries one, else ""
+    reboot: bool              # router clock not yet synced => just booted
+    note: str                 # compact remainder for display (no dupes)
+    msg: str                  # message body
+    raw: str
+
+
+def classify(msg: str) -> tuple[str, str, str, str, str, str]:
+    """Return (category, src, dst, name, mac, note) for a message body.
+
+    `note` is what the viewer shows after the address columns: the address is
+    stripped out so a row never repeats it.
+    """
+    mac = MAC_RE.search(msg)
+    mac = mac.group("mac") if mac else ""
+
+    if msg.startswith("["):
+        m = BRACKET_RE.match(msg)
+        tag = (m.group("cat") if m else "").upper()
+        a = ADDR_TIGHT_RE.search(msg)
+        if a:
+            addrs = (f"{a.group('src')}:{a.group('sport')}",
+                     f"{a.group('dst')}:{a.group('dport')}")
+        else:
+            a = ADDR_NOPORT_RE.search(msg)
+            addrs = (a.group("src"), a.group("dst")) if a else ("", "")
+        if tag == "FILTER":
+            return ("FILTER", *addrs, "", mac, compact_bracket(msg, tag))
+        if tag == "MAC_BIND":
+            return ("MACBIND", *addrs, "", mac, compact_bracket(msg, tag))
+        if tag == "DSL":
+            return ("ADSL", "", "", "", mac, strip_sref(msg))
+        # e.g. [Pass][Unknown DNS query type][Hostname=co.uk]
+        h = re.search(r"Hostname=(?P<name>[^\]]+)", msg)
+        name = h.group("name") if h else ""
+        return ("SYS", "", "", name, mac, compact_bracket(msg, tag))
+
+    if "DNS ->" in msg:
+        d = DNS_RE.search(msg)
+        s = DNS_SRC_RE.search(msg)
+        name = d.group("name") if d else ""
+        via = f"via {d.group('server')}" if d else ""
+        return ("DNS", s.group("ip") if s else "", "", name, mac, via)
+
+    if msg.startswith("Local User") and PROTO_RE.search(msg):
+        a = ADDR_SPACED_RE.search(msg)
+        src = f"{a.group('src')}:{a.group('sport')}" if a else ""
+        dst = f"{a.group('dst')}:{a.group('dport')}" if a else ""
+        proto = "UDP" if "(UDP)" in msg else "TCP"
+        note = proto + (" close" if "close connection" in msg else " open")
+        return ("SESSION", src, dst, "", mac, note)
+
+    if "PPPoE" in msg[:40]:
+        return ("PPPOE", "", "", "", mac, msg)
+    if msg.startswith("ADSL_Status") or "[DSL]" in msg[:30]:
+        # "[DSL] Status was switched:" lines are prefixed with the uptime.
+        i = msg.find("[DSL]")
+        return ("ADSL", "", "", "", mac, msg[i:] if i >= 0 else msg)
+    return ("OTHER", "", "", "", mac, msg)
+
+
+FLAGS_RE = re.compile(r"Flag=(?P<f>[A-Z]+)")
+TLEN_RE = re.compile(r"TLen=(?P<t>\d+)")
+DIRECTION_RE = re.compile(r"\[(?P<dir>[A-Z/]+->[A-Z/]+),")
+
+
+def compact_bracket(msg: str, tag: str) -> str:
+    """Summarise a [TAG][ACTION][DIR..][..] line for one display column."""
+    parts = []
+    action = re.match(r"\[[^\]]+\]\[([^\]]+)\]", msg)
+    if action:
+        parts.append(action.group(1))
+    d = DIRECTION_RE.search(msg)
+    if d:
+        parts.append(d.group("dir"))
+    for proto in ("TCP", "UDP", "ICMP"):
+        if f"({proto})" in msg or f"[{proto}]" in msg:
+            parts.append(proto)
+            break
+    f = FLAGS_RE.search(msg)
+    if f:
+        parts.append(f"Flag={f.group('f')}")
+    t = TLEN_RE.search(msg)
+    if t:
+        parts.append(f"len={t.group('t')}")
+    if not parts:
+        # e.g. [Pass][Unknown DNS query type][Hostname=co.uk]
+        inner = re.findall(r"\[([^\]]+)\]", msg)
+        parts = [x for x in inner[1:] if "=" not in x] or inner
+    return " ".join(parts)
+
+
+def strip_sref(msg: str) -> str:
+    """Drop the [@S:R=..] block, which the src->dst columns already show."""
+    i = msg.find("[@S:R=")
+    if i < 0:
+        return msg
+    j = msg.find("]", i)
+    return (msg[:i] + msg[j + 1:]) if j > 0 else msg
+
+
+def parse(raw: str, arr: float) -> Rec:
+    """Parse one syslog line. `arr` is the local arrival time."""
+    m = LINE_RE.match(raw)
+    if not m:
+        return Rec(arr, arr, "", "OTHER", "", "", "", "", False, raw.strip(),
+                   raw.strip(), raw)
+    # DrayOS embeds literal "#012"/"#015" instead of CR/LF in some messages.
+    msg = m.group("msg").replace("#015", "").replace("#012", " ").strip()
+    cat, src, dst, name, mac, note = classify(msg)
+    stamp = f"{m.group('mon')} {int(m.group('day')):>2} {m.group('hms')}"
+    # A Vigor logs "Jan  1 00:00:xx" until NTP syncs, so such lines are the
+    # first ones out after a reboot — worth flagging for crash triage.
+    reboot = (m.group('mon') == 'Jan' and m.group('day') == '1')
+    return Rec(stamp_to_epoch(stamp, arr), arr, stamp, cat, src, dst, name,
+               mac, reboot, note, msg, raw)
+
+
+def stamp_to_epoch(stamp: str, now: float) -> float:
+    """Best-effort epoch for a syslog stamp that carries no year.
+
+    Syslog omits the year, so take the most recent month/day that is not in
+    the future. A `Jan  1` stamp from a router whose clock has not synced yet
+    therefore lands near the real reboot instead of a past January.
+    """
+    try:
+        mon, rest = stamp.split(None, 1)
+        day, hms = rest.split(None, 1)
+        hh, mm, ss = (int(x) for x in hms.split(":"))
+        m = MONTHS[mon]
+    except (ValueError, KeyError):
+        return now
+    year = time.localtime(now).tm_year
+    for y in (year, year - 1):
+        try:
+            e = time.mktime((y, m, int(day), hh, mm, ss, 0, 0, -1))
+        except (OverflowError, ValueError):
+            continue
+        if e <= now + 3600:          # tolerate a small clock overshoot
+            return e
+    return now
+
+
+# --------------------------------------------------------------------------- #
+# readers
+# --------------------------------------------------------------------------- #
+
+class Reader(threading.Thread):
+    """Stream one remote log file into `out` as (source, line, arrival_ts).
+
+    `tail -F` supplies the seed lines and then the live tail, and follows the
+    file across logrotate renames.
+    """
+
+    def __init__(self, source, remote_path, seed, out, host, stop):
+        super().__init__(daemon=True, name=f"reader:{source}")
+        self.source, self.remote_path = source, remote_path
+        self.seed, self.out, self.host, self.stop = seed, out, host, stop
+        self.error: str | None = None
+        self.lines = 0
+        self.proc: subprocess.Popen | None = None
+        self._stderr: deque[str] = deque(maxlen=20)
+
+    def run(self) -> None:
+        tail = (f"tail -n {int(self.seed)} -F "
+                f"{shlex.quote(self.remote_path)}")
+        try:
+            p = subprocess.Popen(["ssh", *SSH_OPTS, self.host, tail],
+                                 stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE,
+                                 encoding="utf-8", errors="replace",
+                                 bufsize=1)
+        except OSError as e:
+            self.error = f"spawn ssh failed: {e}"
+            return
+        self.proc = p
+        assert p.stdout is not None
+        # stderr must be drained continuously: tail -F retries a missing file
+        # forever, and a full 64 KiB pipe would block it and silently freeze us.
+        threading.Thread(target=self._drain_stderr, args=(p,), daemon=True,
+                         name=f"stderr:{self.source}").start()
+        try:
+            for line in p.stdout:
+                if self.stop.is_set():
+                    break
+                line = line.rstrip("\n")
+                if line:
+                    self.lines += 1
+                    self.out.put((self.source, line, time.time()))
+        except (OSError, ValueError) as e:
+            # raised when close() shuts the pipe under us during shutdown
+            if not self.stop.is_set():
+                self.error = f"read failed: {e}"
+        finally:
+            if not self.stop.is_set() and not self.error:
+                rc = p.poll() if p.poll() is not None else p.wait()
+                why = "; ".join(list(self._stderr)[-4:]).strip()
+                if why:
+                    self.error = why
+                elif rc:
+                    self.error = (f"stream ended (ssh rc={rc}); is your key "
+                                  f"loaded in the ssh agent?")
+                else:
+                    self.error = "stream ended (log file closed)"
+
+    def _drain_stderr(self, p: subprocess.Popen) -> None:
+        assert p.stderr is not None
+        try:
+            for line in p.stderr:
+                line = line.rstrip("\n")
+                if line:
+                    self._stderr.append(line)
+        except (OSError, ValueError):
+            pass
+
+    def close(self) -> None:
+        """Terminate the ssh child and unblock a readline waiting on stdout.
+
+        stop.set() alone cannot wake a thread parked in readline, so without
+        this the child (and its remote `tail -F`) outlives us on a quiet log.
+        """
+        p = self.proc
+        if p is None:
+            return
+        try:
+            if p.poll() is None:
+                p.terminate()
+        except OSError:
+            pass
+        try:
+            if p.stdout:
+                p.stdout.close()
+        except OSError:
+            pass
+
+
+class FileTailReader(threading.Thread):
+    """Offline mode: read a local capture, optionally waiting for growth."""
+
+    def __init__(self, source, path, seed, out, follow, stop):
+        super().__init__(daemon=True, name=f"filereader:{source}")
+        self.source, self.path = source, path
+        self.seed, self.out, self.follow, self.stop = seed, out, follow, stop
+        self.error: str | None = None
+        self.lines = 0
+
+    def run(self) -> None:
+        try:
+            with open(self.path, "r", errors="replace") as fh:
+                lines = fh.readlines()
+                for line in lines[-self.seed:]:
+                    line = line.rstrip("\n")
+                    if line:
+                        self.lines += 1
+                        self.out.put((self.source, line, time.time()))
+                if not self.follow:
+                    return
+                fh.seek(0, os.SEEK_END)
+                while not self.stop.is_set():
+                    line = fh.readline()
+                    if not line:
+                        time.sleep(0.3)
+                        continue
+                    line = line.rstrip("\n")
+                    if line:
+                        self.lines += 1
+                        self.out.put((self.source, line, time.time()))
+        except OSError as e:
+            self.error = str(e)
+
+
+# --------------------------------------------------------------------------- #
+# model
+# --------------------------------------------------------------------------- #
+
+class Model:
+    """Ring buffer of records plus the filtered view over it."""
+
+    def __init__(self, capacity: int = BUFFER_LINES):
+        self.capacity = capacity
+        self.buf: deque[Rec] = deque(maxlen=capacity)
+        self.shown: list[int] = []    # indices into buf, ascending
+        self.pattern: re.Pattern | None = None
+        self.filter_text = ""
+        self.hidden: set[str] = set()
+        self.error: str | None = None
+        self.total = 0
+        self.counts: dict[str, int] = {c: 0 for c in CATEGORIES}
+        self.rate_total = 0.0
+        self.rate_shown = 0.0
+        self._win_total = 0
+        self._win_shown = 0
+        self._win_start = time.time()
+
+    def set_filter(self, text: str) -> str | None:
+        """Install a regex filter. Returns an error string if invalid.
+
+        An invalid pattern must leave the current filter untouched, otherwise a
+        typo silently widens the view back to everything.
+        """
+        pat: re.Pattern | None = None
+        if text:
+            try:
+                pat = re.compile(text, re.IGNORECASE)
+            except re.error as e:
+                return f"bad regex: {e}"
+        self.pattern = pat
+        self.filter_text = text
+        self.rescan()
+        return None
+
+    def toggle_category(self, cat: str) -> None:
+        if cat in self.hidden:
+            self.hidden.discard(cat)
+        else:
+            self.hidden.add(cat)
+        self.rescan()
+
+    def only_category(self, cat: str) -> None:
+        self.hidden = set(CATEGORIES) - {cat}
+        self.rescan()
+
+    def show_all(self) -> None:
+        self.hidden = set()
+        self.rescan()
+
+    def _accept(self, r: Rec) -> bool:
+        if r.cat in self.hidden:
+            return False
+        if self.pattern is None:
+            return True
+        return bool(self.pattern.search(r.raw))
+
+    def add(self, recs: list[Rec]) -> None:
+        if not recs:
+            return
+        if len(recs) > self.capacity:
+            # A seed burst can be larger than the buffer; nothing older than
+            # the newest window would survive anyway. This also guarantees
+            # overflow <= len(self.buf), so the eviction loop below is safe.
+            recs = recs[-self.capacity:]
+        overflow = len(self.buf) + len(recs) - self.capacity
+        if overflow > 0:
+            for _ in range(overflow):
+                old = self.buf.popleft()
+                self.counts[old.cat] = max(self.counts.get(old.cat, 0) - 1, 0)
+            self.shown = [i - overflow for i in self.shown if i >= overflow]
+        for r in recs:
+            self.buf.append(r)
+            self.total += 1
+            self._win_total += 1
+            self.counts[r.cat] = self.counts.get(r.cat, 0) + 1
+            if self._accept(r):
+                self.shown.append(len(self.buf) - 1)
+                self._win_shown += 1
+
+    def rescan(self) -> None:
+        self.shown = [i for i, r in enumerate(self.buf) if self._accept(r)]
+
+    def tick_rates(self) -> None:
+        now = time.time()
+        dt = max(now - self._win_start, 1e-6)
+        self.rate_total = self._win_total / dt
+        self.rate_shown = self._win_shown / dt
+        self._win_total = self._win_shown = 0
+        self._win_start = now
+
+
+# --------------------------------------------------------------------------- #
+# UI
+# --------------------------------------------------------------------------- #
+
+# Some terminals (TERM=xterm in normal cursor mode) send CSI H / CSI F for
+# HOME/END. curses only maps the terminfo form, so recognise these by hand.
+CSI_KEYS = {(ord("["), ord("H")): "home", (ord("["), ord("F")): "end",
+            (ord("O"), ord("H")): "home", (ord("O"), ord("F")): "end"}
+
+
+def read_key(stdscr) -> str | int:
+    """Return a curses key code, or 'home'/'end' for the CSI forms."""
+    key = stdscr.getch()
+    if key != 27:                       # not ESC
+        return key
+    # Drain the rest of the sequence without blocking.
+    stdscr.nodelay(True)
+    a, b = stdscr.getch(), stdscr.getch()
+    return CSI_KEYS.get((a, b), 27)
+
+
+HELP = ("/ filter  c/C cats  f pause  PgUp/PgDn  HOME/END (g/G)  t time  q quit")
+# "!" marks a line whose router clock had not synced yet, i.e. right after a
+# reboot. Those lines are the ones to look at when triaging an unexpected boot.
+
+
+class UI:
+    def __init__(self, stdscr, model: Model):
+        self.s = stdscr
+        self.m = model
+
+        self.top = 0
+        self.follow = True
+        self.show_router_time = True
+        self.status = ""
+        self.status_until = 0.0
+        self.colors: dict[str, int] = {}
+        self._init_colors()
+
+    def _init_colors(self) -> None:
+        names = {"red": curses.COLOR_RED, "cyan": curses.COLOR_CYAN,
+                 "dim": curses.COLOR_BLUE, "yellow": curses.COLOR_YELLOW,
+                 "magenta": curses.COLOR_MAGENTA,
+                 "green": curses.COLOR_GREEN,
+                 "bold": curses.COLOR_WHITE, "white": curses.COLOR_WHITE}
+        if not curses.has_colors():
+            self.colors = {k: (curses.A_BOLD if k == "bold" else
+                               curses.A_DIM if k == "dim" else curses.A_NORMAL)
+                           for k in names}
+            return
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+            bg = -1
+        except curses.error:
+            bg = curses.COLOR_BLACK
+        for i, (name, fg) in enumerate(names.items(), 1):
+            try:
+                curses.init_pair(i, fg, bg)
+            except curses.error:
+                pass
+            attr = curses.color_pair(i)
+            if name == "dim":
+                attr |= curses.A_DIM
+            if name == "bold":
+                attr |= curses.A_BOLD
+            self.colors[name] = attr
+
+    def flash(self, text: str, secs: float = 4.0) -> None:
+        self.status, self.status_until = text, time.time() + secs
+
+    def body_rows(self) -> int:
+        return max(self.s.getmaxyx()[0] - self._header_rows() - 1, 1)
+
+    def _header_rows(self) -> int:
+        return 3 + (1 if self.m.error else 0) + \
+               (1 if self.status and time.time() < self.status_until else 0)
+
+    def _header_lines(self) -> list[tuple[str, int]]:
+        m = self.m
+        live = "PAUSED" if not self.follow else "LIVE"
+        cats = " ".join(
+            f"{c}:{m.counts.get(c, 0)}" if c not in m.hidden else f"[{c}]"
+            for c in CATEGORIES)
+        head = [
+            (f" VIGOR LOGS  {live:<6}  "
+             f"{time.strftime('%Y-%m-%d %H:%M:%S')}  "
+             f"{m.rate_total:6.1f} ln/s  buffer {len(m.buf)}/{m.capacity}  ",
+             curses.A_BOLD),
+            (f" filter: {m.filter_text or '(none)'}  "
+             f"shown {len(m.shown)}/{m.total} ({m.rate_shown:.1f}/s)  ",
+             curses.A_DIM),
+            (f" {cats}   ! = clock unsynced (just rebooted)  "
+             f"time: {'router' if self.show_router_time else 'local arrival'}",
+             curses.A_DIM),
+        ]
+        if m.error:
+            head.append((f" STREAM: {m.error}", curses.A_BOLD))
+        if self.status and time.time() < self.status_until:
+            head.append((f" {self.status}", curses.A_REVERSE))
+        return head
+
+    def _row_text(self, r: Rec, width: int) -> str:
+        """One screen row: time, category, addresses, name, note."""
+        when = (r.stamp if self.show_router_time
+                else time.strftime("%b %d %H:%M:%S", time.localtime(r.arr)))
+        cols = [when, "!" if r.reboot else " ", f"{r.cat:<7}"]
+        if r.src or r.dst:
+            cols.append(f"{r.src} -> {r.dst}" if r.src and r.dst
+                        else (r.src or r.dst))
+        if r.name:
+            cols.append(r.name)
+        if r.note:
+            cols.append(r.note)
+        return " ".join(cols)[:width]
+
+    def draw(self) -> None:
+        h, w = self.s.getmaxyx()
+        head = self._header_lines()
+        self.s.erase()
+
+        row = 0
+        for text, attr in head:
+            if row >= h - 1:
+                break
+            self.s.addnstr(row, 0, text.ljust(w - 1)[:w - 1], w - 1, attr)
+            row += 1
+
+        rows = max(h - row - 1, 0)
+        shown = self.m.shown
+        if rows and shown:
+            start = max(0, min(self.top, len(shown) - rows))
+            self.top = start
+            end = min(start + rows, len(shown))
+            for i, si in enumerate(range(start, end)):
+                r = self.m.buf[shown[si]]
+                attr = self.colors.get(CAT_COLORS.get(r.cat, "white"),
+                                       curses.A_NORMAL)
+                self.s.addnstr(row + i, 0, self._row_text(r, w - 1)
+                               .ljust(w - 1)[:w - 1], w - 1, attr)
+        elif rows and not shown:
+            self.s.addnstr(row, 0, "  (no lines match — press c to unhide "
+                                   "categories or / to change the filter)"
+                           .ljust(w - 1)[:w - 1], w - 1, curses.A_DIM)
+
+        pos = f" {min(self.top + 1, len(shown))}-{min(self.top + rows, len(shown))}" \
+              f"/{len(shown)} {'live' if self.follow else 'paused'} "
+        self.s.addnstr(h - 1, 0, f" {HELP} ".ljust(w - 1)[:w - 1],
+                       w - 1, curses.A_REVERSE)
+        self.s.addnstr(h - 1, max(w - len(pos) - 1, 0), pos[-(w - 1):],
+                       len(pos[-(w - 1):]), curses.A_REVERSE)
+        self.s.refresh()
+
+    def prompt(self, title: str, initial: str = "") -> str | None:
+        """Blocking line editor in the footer. None if aborted with ESC."""
+        h, w = self.s.getmaxyx()
+        self.s.nodelay(False)
+        curses.echo()
+        try:
+            curses.curs_set(1)
+        except curses.error:
+            pass
+        self.s.move(h - 1, 0)
+        self.s.clrtoeol()
+        self.s.addnstr(h - 1, 0, f"{title}{initial}"[:w - 1], w - 1)
+        self.s.refresh()
+        buf = list(initial)
+        rc: str | None = ""
+        while True:
+            ch = self.s.getch()
+            if ch in (10, 13):                       # Enter
+                rc = "".join(buf)
+                break
+            if ch == 27:                             # ESC
+                rc = None
+                break
+            if ch in (curses.KEY_BACKSPACE, 127, 8):
+                if buf:
+                    buf.pop()
+            elif 32 <= ch < 127:
+                buf.append(chr(ch))
+            else:
+                continue
+            self.s.move(h - 1, 0)
+            self.s.clrtoeol()
+            self.s.addnstr(h - 1, 0, f"{title}{''.join(buf)}"[:w - 1], w - 1)
+            self.s.refresh()
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        curses.noecho()
+        self.s.nodelay(True)
+        return rc
+
+    def jump_end(self) -> None:
+        self.top = max(len(self.m.shown) - self.body_rows(), 0)
+
+    def scroll(self, delta: int) -> None:
+        if delta < 0:
+            self.follow = False
+        self.top = max(0, min(self.top + delta,
+                              max(len(self.m.shown) - 1, 0)))
+        if delta > 0 and self.follow:
+            self.jump_end()
+
+
+# --------------------------------------------------------------------------- #
+# main loop
+# --------------------------------------------------------------------------- #
+
+def build_readers(args, out, stop):
+    if args.input:
+        return [FileTailReader("events", args.input, args.seed, out,
+                               follow=not args.no_follow, stop=stop)]
+    sources = [EVENTS_LOG] + ([SESSIONS_LOG] if args.sessions else [])
+    return [Reader(n, f"{args.remote_dir}/{n}", args.seed, out, args.host,
+                   stop) for n in sources]
+
+
+def run(stdscr, args) -> None:
+    try:
+        curses.curs_set(0)      # not all terminals can hide the cursor
+    except curses.error:
+        pass
+    stdscr.nodelay(True)
+    stdscr.keypad(True)
+
+    if args.since:
+        # Size the seed from the observed rate. We deliberately do NOT filter
+        # on the log clock afterwards: an unsynced router stamps fresh lines
+        # "Jan  1", so a stamp cutoff would hide the post-reboot lines.
+        args.seed = min(max(int(parse_duration(args.since) * OBSERVED_RATE),
+                            10), MAX_SEED)
+
+    model = Model()
+    ui = UI(stdscr, model)
+    if args.filter:
+        err = model.set_filter(args.filter)
+        if err:
+            ui.flash(err)
+
+    out: queue.Queue = queue.Queue()
+    stop = threading.Event()
+    readers = build_readers(args, out, stop)
+    for r in readers:
+        r.start()
+
+    ui.jump_end()
+    last_rate = time.time()
+
+    try:
+        while True:
+            key = read_key(stdscr)
+            if key in (ord("q"), ord("Q")):
+                break
+            if key == ord("/"):
+                text = ui.prompt("filter (regex): ", model.filter_text)
+                if text is not None:
+                    err = model.set_filter(text.strip())
+                    ui.flash(err) if err else None
+                    ui.jump_end()
+            elif key == ord("c"):
+                vis = [c for c in CATEGORIES if c not in model.hidden]
+                if vis:
+                    model.toggle_category(vis[0])
+                    ui.flash(f"hid {vis[0]}  (c cycles, C isolates)")
+                else:
+                    model.show_all()
+                    ui.flash("all categories shown")
+                ui.jump_end()
+            elif key == ord("C"):
+                vis = [c for c in CATEGORIES if c not in model.hidden]
+                if vis:
+                    model.only_category(vis[0])
+                    ui.flash(f"only {vis[0]}  (c cycles, C isolates)")
+                else:
+                    model.show_all()
+                ui.jump_end()
+            elif key == ord("f"):
+                ui.follow = not ui.follow
+                if ui.follow:
+                    ui.jump_end()
+            elif key == ord("t"):
+                ui.show_router_time = not ui.show_router_time
+                ui.flash("showing the router's own clock"
+                         if ui.show_router_time else
+                         "showing local arrival time (when we received it)")
+            elif key == ord("r"):
+                model.rescan()
+                ui.flash("buffer rescanned")
+            elif key in (curses.KEY_UP, ord("k")):
+                ui.scroll(-1)
+            elif key in (curses.KEY_DOWN, ord("j")):
+                ui.scroll(1)
+            elif key in (curses.KEY_PPAGE, ord("b")):
+                ui.scroll(-ui.body_rows())
+            elif key in (curses.KEY_NPAGE, ord(" ")):
+                ui.scroll(ui.body_rows())
+            elif key in (curses.KEY_HOME, "home", ord("g")):
+                ui.top, ui.follow = 0, False
+            elif key in (curses.KEY_END, "end", ord("G")):
+                ui.follow = True
+                ui.jump_end()
+
+            # Drain the stream with a bounded budget so the UI stays smooth.
+            recs: list[Rec] = []
+            deadline = time.time() + 0.05
+            while True:
+                try:
+                    source, line, ts = out.get_nowait()
+                except queue.Empty:
+                    break
+                recs.append(parse(line, ts))
+                if time.time() > deadline:
+                    break
+            if recs:
+                at_bottom = ui.top + ui.body_rows() >= len(model.shown)
+                model.add(recs)
+                if ui.follow and (at_bottom or not model.shown):
+                    ui.jump_end()
+
+            for r in readers:
+                if r.error and not model.error:
+                    model.error = f"[{r.source}] {r.error}"
+
+            if time.time() - last_rate >= 1.0:
+                model.tick_rates()
+                last_rate = time.time()
+
+            ui.draw()
+            time.sleep(0.08)
+    finally:
+        stop.set()
+        # stop.set() cannot wake a thread parked in readline, so terminate the
+        # ssh children explicitly or their remote `tail -F` outlives us.
+        for r in readers:
+            closer = getattr(r, "close", None)
+            if closer:
+                closer()
+
+
+def parse_duration(dur: str) -> float:
+    m = re.fullmatch(r"(\d+)\s*([smhd])", dur.strip())
+    if not m:
+        raise SystemExit(f"--since: expected e.g. 30m / 2h / 3d, got {dur!r}")
+    return int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="top-like interactive viewer for the Vigor syslog",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__.split("KEYS", 1)[-1])
+    ap.add_argument("--host", default=None,
+                    help="ssh target for the log host, e.g. an ssh config "
+                         "alias (or $VIGOR_LOG_HOST, or host= in "
+                         f"{CONFIG_PATH})")
+    ap.add_argument("-d", "--remote-dir", default=None,
+                    help=f"remote log directory (or $VIGOR_LOG_DIR, or "
+                         f"dir= in the config; default {REMOTE_DIR})")
+    ap.add_argument("-s", "--sessions", action="store_true",
+                    help="also follow vigor-sessions.log (high volume)")
+    ap.add_argument("-n", "--seed", type=int, default=SEED_LINES,
+                    help=f"lines to read back on start (default: {SEED_LINES}, "
+                         f"max: {BUFFER_LINES})")
+    ap.add_argument("--since", metavar="DUR",
+                    help="seed a window like 30m/2h/3d, then follow")
+    ap.add_argument("-f", "--filter", default=None,
+                    help="start with this regex filter")
+    ap.add_argument("--input", metavar="FILE",
+                    help="offline: read a local captured log file")
+    ap.add_argument("--no-follow", action="store_true",
+                    help="with --input: do not wait for the file to grow")
+    args = ap.parse_args()
+
+    if not 1 <= args.seed <= BUFFER_LINES:
+        ap.error(f"--seed must be between 1 and {BUFFER_LINES} "
+                 f"(the ring-buffer size); got {args.seed}")
+
+    cfg = read_config_file()
+    args.remote_dir = (args.remote_dir or os.environ.get("VIGOR_LOG_DIR")
+                       or cfg.get("dir") or REMOTE_DIR).rstrip("/")
+
+    if args.input:
+        args.host = None
+    else:
+        args.host = resolve_host(args.host, cfg)
+        if not args.host:
+            ap.error(
+                "no log host configured. Use --host <ssh-target>, or "
+                "export VIGOR_LOG_HOST=<ssh-target>, or add "
+                '"host = <ssh-target>" to ' + CONFIG_PATH + ".\n"
+                "Tip: define an ssh config alias so no credentials land in "
+                "history. For a captured file instead, use --input FILE.")
+        if not os.environ.get("SSH_AUTH_SOCK"):
+            ap.error("SSH_AUTH_SOCK is unset, so a passphrase-protected key "
+                     "cannot be used. Load your key into the ssh agent first "
+                     "(see the SETUP section above).")
+
+    try:
+        curses.wrapper(run, args)
+    except KeyboardInterrupt:
+        pass
+    except curses.error as e:
+        print(f"curses error (terminal too small?): {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
