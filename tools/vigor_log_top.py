@@ -51,12 +51,24 @@ CONFIG
     untrusted network is not verified.
 
 SETUP
-    If the key is passphrase protected, load it into the agent first. The
-    passphrase is requested through a GUI dialog, so it never passes through
-    a pipe or appears in shell history:
+    Nothing to prepare. ssh runs in BatchMode (it must: the TUI owns the
+    terminal and ssh's stdin is /dev/null), so it can never ask for a
+    passphrase itself. Instead, before the TUI starts, this script queries the
+    agent and, if it holds no identities, runs `ssh-add` for the keys ssh
+    would offer for that host. The passphrase is then obtained in one of three
+    ways:
 
-        export SSH_ASKPASS=/usr/bin/ssh-askpass SSH_ASKPASS_REQUIRE=force
-        setsid ssh-add ~/.ssh/<key-path> >/dev/null 2>&1 &
+      1. Typed in the terminal. This is the default whenever a controlling
+         terminal is available, and is safe because curses has not started yet.
+      2. Entered in a GUI dialog (ssh-askpass or similar). Used only when no
+         terminal can be typed into -- launched from a .desktop file or a
+         wrapper -- and only if a display server and a helper are present.
+      3. Otherwise the script exits with an error rather than hanging.
+
+    Override with VIGOR_LOG_ASKPASS=0 (never a dialog), =1 (always use a
+    dialog) or =/path/to/helper. In every case the passphrase is never an
+    argument to a command and never appears in shell history. Use
+    --no-agent-load to exit with an error instead of prompting.
 
 EXAMPLES
     tools/vigor_log_top.py --host vigor-logs          # follow vigor.log
@@ -78,13 +90,19 @@ KEYS
 from __future__ import annotations
 
 import argparse
+import atexit
 import curses
+import getpass
 import os
 import queue
 import re
 import shlex
+import shutil
+import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -137,11 +155,385 @@ SSH_OPTS = [
     # -n: stdin from /dev/null. Without it, ssh inherits the terminal and
     # consumes every keystroke, leaving the TUI without keyboard input.
     "-n",
+    # BatchMode: ssh must never prompt. It has no terminal to prompt on (see
+    # -n above), so a prompt would just hang or be answered by nothing. Any
+    # passphrase has to be in the agent beforehand -- see
+    # ensure_agent_identities(), which arranges that before curses starts.
     "-o", "BatchMode=yes",
     "-o", "ConnectTimeout=10",
     "-o", "ServerAliveInterval=30",
     "-o", "StrictHostKeyChecking=accept-new",
 ]
+
+# --------------------------------------------------------------------------- #
+# ssh agent bootstrap
+# --------------------------------------------------------------------------- #
+
+ASKPASS_CANDIDATES = ["ssh-askpass", "ssh-askpass-gnome", "ssh-askpass-kde",
+                      "ksshaskpass", "lxqt-ssh-askpass", "ssh-askpass-mate"]
+DEFAULT_KEY_NAMES = ["id_ed25519", "id_ecdsa_sk", "id_ecdsa", "id_rsa",
+                     "id_dsa"]
+LOAD_TIMEOUT = 120      # per key: one dialog or one typed answer, no retries
+
+
+def terminal_usable() -> bool:
+    """Whether a passphrase can be typed here, i.e. /dev/tty is reachable.
+
+    sys.stdin.isatty() is not sufficient: a process may hold a pty on stdin
+    without owning a controlling terminal (started with setsid, or by a wrapper
+    that allocates a pty only to capture output). ssh-add reads the passphrase
+    from /dev/tty regardless of its stdin, so in that state it would block on a
+    prompt nobody can answer.
+    """
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR)
+    except OSError:
+        return False
+    os.close(fd)
+    return True
+
+
+def find_askpass() -> str | None:
+    """GUI passphrase helper to use, or None to prompt on the terminal.
+
+    The terminal prompt is the default whenever a controlling terminal is
+    available, and it takes precedence over an inherited SSH_ASKPASS: editors
+    such as VS Code export SSH_ASKPASS and SSH_ASKPASS_REQUIRE=force into every
+    terminal, which would otherwise redirect the prompt to a GUI dialog the
+    user did not request. A helper is used only when no terminal can be typed
+    into (started from a launcher, a .desktop file or a wrapper) or when the
+    user opts in with VIGOR_LOG_ASKPASS. It is skipped when no display server
+    is present, because an askpass helper without one either exits with an
+    error or blocks indefinitely.
+
+    VIGOR_LOG_ASKPASS: "0" never use a dialog, "1" use the best available
+    helper, any other value is the helper to run (a bare name is resolved
+    through PATH, as ssh-add itself would resolve it).
+    """
+    opt_in = os.environ.get("VIGOR_LOG_ASKPASS")
+    if opt_in is not None:
+        if opt_in in ("", "0"):
+            return None
+        if opt_in == "1":
+            return default_askpass()
+        path = (opt_in if os.path.dirname(opt_in)
+                else shutil.which(opt_in))
+        if path and os.access(path, os.X_OK):
+            return path
+        print(f"warning: VIGOR_LOG_ASKPASS={opt_in!r} is not an executable; "
+              "falling back to the terminal prompt", file=sys.stderr)
+        return None
+    if terminal_usable():
+        return None
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return None
+    return default_askpass()
+
+
+def default_askpass() -> str | None:
+    """Best available GUI helper: an explicit SSH_ASKPASS, else a known one."""
+    env = os.environ.get("SSH_ASKPASS", "")
+    if env and os.access(env, os.X_OK):
+        return env
+    for name in ASKPASS_CANDIDATES:
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
+def _single_shot_askpass(real_helper: str) -> str | None:
+    """Wrap a GUI helper so it is asked at most once, then fails.
+
+    ssh-add retries a rejected passphrase forever when the answer arrives from
+    an askpass helper, re-invoking it several times a second. Without a cap a
+    single mistyped passphrase produces thousands of dialogs until our timeout.
+    The wrapper answers once and exits non-zero afterwards, which makes
+    ssh-add give up immediately; the terminal path needs no such cap because
+    ssh-add limits typed attempts to three.
+    """
+    try:
+        d = tempfile.mkdtemp(prefix="vigor-askpass-")
+    except OSError:
+        return None
+    script = os.path.join(d, "askpass")
+    marker = os.path.join(d, "asked")
+    try:
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\n"
+                     f'if [ -e "{marker}" ]; then exit 1; fi\n'
+                     f'printf "" > "{marker}"\n'
+                     f'exec "{real_helper}" "$@"\n')
+        os.chmod(script, 0o700)
+    except OSError:
+        shutil.rmtree(d, ignore_errors=True)
+        return None
+    return script
+
+
+def _reset_single_shot(wrapper: str) -> None:
+    """Allow the wrapper to answer once more, for the next key."""
+    marker = os.path.join(os.path.dirname(wrapper), "asked")
+    try:
+        os.unlink(marker)
+    except OSError:
+        pass
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """Kill ssh-add and the askpass helper it spawned.
+
+    The helper is a grandchild, so terminating ssh-add alone would leave it
+    running and reparented.
+    """
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def agent_state() -> bool | None:
+    """True: agent holds identities. False: empty agent. None: unreachable."""
+    try:
+        p = subprocess.run(["ssh-add", "-l"], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode == 0:
+        return True
+    return False if p.returncode == 1 else None
+
+
+def start_agent() -> bool:
+    """Start a private ssh-agent and adopt it; used when none is running.
+
+    The agent is required only for the lifetime of this process, so it is
+    terminated on exit. atexit alone cannot cover that: it does not run for
+    SIGTERM or SIGHUP, which is how a stuck curses process is usually stopped,
+    so the same cleanup is installed as a signal handler.
+    """
+    try:
+        p = subprocess.run(["ssh-agent", "-s"], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if p.returncode != 0 or not p.stdout:
+        return False
+    vals = dict(re.findall(r"^(SSH_[A-Z_]+)=([^;\s]+)", p.stdout, re.M))
+    if not vals.get("SSH_AUTH_SOCK"):
+        return False
+    os.environ.update(vals)
+    pid = vals.get("SSH_AGENT_PID")
+    if pid and pid.isdigit():
+        _register_cleanup(int(pid))
+    return True
+
+
+def _register_cleanup(agent_pid: int) -> None:
+    """Terminate our private ssh-agent on exit, including on SIGTERM/SIGHUP."""
+    def stop(*_a) -> None:
+        try:
+            os.kill(agent_pid, signal.SIGTERM)
+        except OSError:
+            pass
+    atexit.register(stop)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            # Nothing else in this program installs handlers for these, so the
+            # handler stops the agent and then reproduces the default behaviour
+            # to keep the usual exit status.
+            def handler(signo, _frame, _stop=stop):
+                _stop()
+                signal.signal(signo, signal.SIG_DFL)
+                os.kill(os.getpid(), signo)
+            signal.signal(sig, handler)
+        except (ValueError, OSError):
+            # Not the main thread, or the signal is unavailable here; the
+            # atexit handler still covers a normal exit.
+            pass
+
+
+def expand_ssh_tokens(value: str, remote_user: str, host: str) -> str:
+    """Substitute the ssh_config percent-tokens in an IdentityFile value.
+
+    `ssh -G` prints IdentityFile verbatim, so the tokens documented in
+    ssh_config(5) survive into our copy and must be expanded here or the path
+    can never exist. Tokens we cannot reproduce faithfully (%C, %f, %t, %T) are
+    left as-is, which makes the path fail the existence check rather than
+    silently resolve to something wrong.
+    """
+    hostname = socket.gethostname()
+    replacements = {
+        "d": os.path.expanduser(os.path.join("~", ".ssh")),
+        "h": host, "n": host,
+        "i": str(os.getuid()), "u": getpass.getuser(),
+        "l": hostname, "L": hostname.split(".")[0],
+        "r": remote_user,
+    }
+    out, i = [], 0
+    while i < len(value):
+        if value[i] == "%" and i + 1 < len(value):
+            tok = value[i + 1]
+            if tok == "%":
+                out.append("%")
+            elif tok in replacements:
+                out.append(replacements[tok])
+            else:
+                out.append(value[i:i + 2])
+            i += 2
+        else:
+            out.append(value[i])
+            i += 1
+    return os.path.expanduser("".join(out))
+
+
+def keys_for_host(host: str) -> list[str]:
+    """Existing private keys ssh would offer for `host`, in offer order."""
+    keys: list[str] = []
+    remote_user = getpass.getuser()
+    try:
+        p = subprocess.run(["ssh", "-G", host], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=15)
+        if p.returncode == 0:
+            entries: list[str] = []
+            for line in p.stdout.splitlines():
+                name, _, rest = line.partition(" ")
+                value = rest.strip().strip('"')
+                key = name.lower()
+                if key == "user" and value:
+                    remote_user = value
+                elif key == "identityfile":
+                    entries.append(value)
+            # `IdentityFile none` is an explicit "offer no identity file".
+            for value in entries:
+                if value.lower() in ("", "none"):
+                    continue
+                path = expand_ssh_tokens(value, remote_user, host)
+                if os.path.isfile(path) and path not in keys:
+                    keys.append(path)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if not keys:
+        for name in DEFAULT_KEY_NAMES:
+            path = os.path.expanduser(os.path.join("~/.ssh", name))
+            if os.path.isfile(path) and path not in keys:
+                keys.append(path)
+    return keys
+
+
+def ensure_agent_identities(host: str) -> bool:
+    """Make sure ssh can authenticate `host` without ever prompting.
+
+    ssh runs with BatchMode=yes and stdin from /dev/null, so it cannot ask for
+    a key passphrase: it would submit an empty response and terminate with
+    "Permission denied (publickey)". So the passphrase is collected here,
+    before curses owns the terminal: typed on the terminal by default, or
+    through a GUI helper only when no terminal can be typed into (see
+    find_askpass).
+    """
+    state = agent_state()
+    if state is True:
+        return True
+    if state is None:
+        if os.environ.get("SSH_AUTH_SOCK"):
+            print("warning: SSH_AUTH_SOCK is set but the agent is not "
+                  "reachable; starting a private one", file=sys.stderr)
+        if not start_agent():
+            print("no ssh agent available: install openssh-client's "
+                  "ssh-agent, or load a key yourself with\n"
+                  "    eval $(ssh-agent) && ssh-add ~/.ssh/<key>",
+                  file=sys.stderr)
+            return False
+
+    keys = keys_for_host(host)
+    if not keys:
+        print(f"No private key was found for {host}. Inspect the resolved "
+              f"configuration with `ssh -G {host}`, or add an IdentityFile "
+              f"entry for it to ~/.ssh/config.", file=sys.stderr)
+        return False
+
+    askpass = find_askpass()
+    env = dict(os.environ)
+    if askpass:
+        print(f"Loading a key for {host}: enter the passphrase in the "
+              f"{os.path.basename(askpass)} dialog.", file=sys.stderr)
+    elif not terminal_usable():
+        print(f"Loading a key for {host}: no terminal is available for a "
+              f"passphrase prompt and no GUI helper was found. Load a key "
+              f"yourself with `ssh-add ~/.ssh/<key>`, or set "
+              f"VIGOR_LOG_ASKPASS=/path/to/helper.", file=sys.stderr)
+        return False
+    else:
+        # SSH_ASKPASS_REQUIRE=force makes ssh-add use a dialog even with a
+        # terminal, so both variables must go, together with the helper.
+        env.pop("SSH_ASKPASS", None)
+        env.pop("SSH_ASKPASS_REQUIRE", None)
+        print(f"Loading a key for {host}; enter its passphrase if prompted:",
+              file=sys.stderr)
+
+    # ssh-add retries a rejected passphrase indefinitely, re-invoking the
+    # helper each time, so the dialog path needs a helper that answers once and
+    # then fails. The terminal path needs no cap: ssh-add allows three tries.
+    wrapper = _single_shot_askpass(askpass) if askpass else None
+    if wrapper:
+        env["SSH_ASKPASS"] = wrapper
+        env["SSH_ASKPASS_REQUIRE"] = "force"
+    try:
+        for key in keys:
+            if wrapper:
+                _reset_single_shot(wrapper)
+            detail = ""
+            try:
+                if wrapper:
+                    # The dialog answers, so stdin must not be read and the
+                    # output can be captured for a precise error report. A new
+                    # process group lets a timeout kill the helper too.
+                    p = subprocess.Popen(["ssh-add", key],
+                                         stdin=subprocess.DEVNULL, env=env,
+                                         stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, text=True,
+                                         start_new_session=True)
+                    try:
+                        out, errtext = p.communicate(timeout=LOAD_TIMEOUT)
+                    except subprocess.TimeoutExpired:
+                        _kill_group(p)
+                        p.communicate()
+                        raise
+                    err = (errtext or out or "").strip().splitlines()
+                    detail = err[-1] if err else ""
+                else:
+                    # ssh-add writes its prompt to /dev/tty and reads the
+                    # answer from it. Capturing either would hide the prompt
+                    # and look like a hang, so both stay attached.
+                    p = subprocess.run(["ssh-add", key], env=env,
+                                       timeout=LOAD_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                print(f"  {key}: no passphrase received within "
+                      f"{LOAD_TIMEOUT}s; the prompt could not be answered.",
+                      file=sys.stderr)
+                continue
+            except OSError as e:
+                print(f"  {key}: cannot run ssh-add: {e}", file=sys.stderr)
+                continue
+            if p.returncode == 0:
+                print(f"  using {key}", file=sys.stderr)
+                return True
+            reason = ("passphrase rejected or dialog cancelled" if wrapper
+                      else "ssh-add failed")
+            print(f"  {key}: {reason}" + (f": {detail}" if detail else ""),
+                  file=sys.stderr)
+    finally:
+        if wrapper:
+            shutil.rmtree(os.path.dirname(wrapper), ignore_errors=True)
+
+    print(f"No key could be loaded for {host}.", file=sys.stderr)
+    if askpass:
+        print("To enter the passphrase in the terminal instead of a dialog, "
+              "set VIGOR_LOG_ASKPASS=0.", file=sys.stderr)
+    return False
 
 # --------------------------------------------------------------------------- #
 # parsing
@@ -391,6 +783,15 @@ class Reader(threading.Thread):
                 why = "; ".join(list(self._stderr)[-4:]).strip()
                 if why:
                     self.error = why
+                    # Match only the authentication form. `tail` runs remotely,
+                    # so a plain "Permission denied" may instead mean the log
+                    # file is unreadable, which a key hint would obscure.
+                    lowered = why.lower()
+                    if ("permission denied (publickey" in lowered
+                            or "no mutual signature algorithm" in lowered):
+                        self.error += (" -- authentication failed: load a key "
+                                       "with `ssh-add ~/.ssh/<key>`, or rerun "
+                                       "without --no-agent-load")
                 elif rc:
                     self.error = (f"stream ended (ssh rc={rc}); confirm the key "
                                   f"is loaded in the ssh agent")
@@ -936,6 +1337,9 @@ def main() -> int:
                     help="offline: read a local captured log file")
     ap.add_argument("--no-follow", action="store_true",
                     help="with --input: do not wait for the file to grow")
+    ap.add_argument("--no-agent-load", action="store_true",
+                    help="do not load a key into the ssh agent; exit with an "
+                         "error if no identity is available")
     args = ap.parse_args()
 
     if not 1 <= args.seed <= BUFFER_LINES:
@@ -958,10 +1362,25 @@ def main() -> int:
                 "Defining an ssh config alias avoids recording credentials in "
                 "shell history. To browse a captured file instead, use "
                 "--input FILE.")
-        if not os.environ.get("SSH_AUTH_SOCK"):
-            ap.error("SSH_AUTH_SOCK is unset, so a passphrase-protected key "
-                     "cannot be used. Load the key into the ssh agent first "
-                     "(see the SETUP section above).")
+        if args.no_agent_load:
+            # Presence of SSH_AUTH_SOCK proves nothing: a socket left by a dead
+            # agent is indistinguishable from a live one until it is queried.
+            state = agent_state()
+            if state is None:
+                ap.error("--no-agent-load was given but no ssh agent is "
+                         "reachable, so a passphrase-protected key cannot be "
+                         "used. Omit --no-agent-load to let this script load "
+                         "the key, or load it yourself:\n"
+                         "    eval $(ssh-agent) && ssh-add ~/.ssh/<key>")
+            if state is False:
+                print("warning: the ssh agent holds no identities, so only an "
+                      "unprotected key can authenticate. Remove "
+                      "--no-agent-load to load one.", file=sys.stderr)
+        elif not ensure_agent_identities(args.host):
+            ap.error("No usable ssh identity for "
+                     f"{args.host!r}. Load a key yourself with "
+                     "`ssh-add ~/.ssh/<key>`, or configure one with an "
+                     f"`IdentityFile` entry (see `ssh -G {args.host}`).")
 
     try:
         curses.wrapper(run, args)
